@@ -1,0 +1,13 @@
+/.vs/
+/.vscode/
+.idea/
+.env
+.env.*
+!.env.example
+*.local
+*.exe
+*.test
+coverage.out
+/main.go
+/telegram-check/db-check/
+/telegram-check/kafka-check/

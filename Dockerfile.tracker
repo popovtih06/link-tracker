@@ -1,0 +1,11 @@
+FROM golang:1.26
+WORKDIR /app
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd ./cmd
+COPY internal ./internal
+
+RUN go build -o /app/tracker ./cmd/tracker
+CMD ["/app/tracker"]
