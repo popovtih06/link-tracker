@@ -18,8 +18,8 @@ var ErrSubscriptionExists = errors.New("подписка уже существу
 func AddSubscription(db *sql.DB, chatID int64, sub Subscription) error {
 	result, err := db.Exec(
 		`INSERT INTO subscriptions (chat_id, repository, last_sha)
-    VALUES ($1, $2, $3)
-    ON CONFLICT (chat_id, repository) DO NOTHING`,
+     	VALUES ($1, $2, $3)
+     	ON CONFLICT (chat_id, repository) DO NOTHING`,
 		chatID, sub.Repository, sub.LastSHA,
 	)
 	if err != nil {

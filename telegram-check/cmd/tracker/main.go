@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"linktracker/internal/githubrepo"
+	"linktracker/internal/stackoverflow"
 	"linktracker/internal/storage"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/valkey-io/valkey-go"
 )
 
 type SubscriptionsResponse struct {
@@ -56,7 +58,7 @@ func publishChange(ctx context.Context, client *kgo.Client, change ChatRepoUpdat
 	return client.ProduceSync(ctx, record).FirstErr()
 }
 
-func findAllChanges(ctx context.Context, db *sql.DB, lookup *githubrepo.CommitLookup) ([]ChatRepoUpdate, error) {
+func findAllChanges(db *sql.DB, cache valkey.Client) ([]ChatRepoUpdate, error) {
 	allSubs, err := storage.ListAllSubscriptions(db)
 	if err != nil {
 		return []ChatRepoUpdate{}, err
@@ -64,15 +66,13 @@ func findAllChanges(ctx context.Context, db *sql.DB, lookup *githubrepo.CommitLo
 	updates := make([]ChatRepoUpdate, 0)
 	for chatID, subs := range allSubs {
 		for _, sub := range subs {
-			owner, repo, _ := strings.Cut(sub.Repository, "/")
-			sha, err := lookup.Get(ctx, owner, repo)
+			latest, err := latestSubscriptionValueCached(cache, sub.Repository)
 			if err != nil {
-				fmt.Printf("Ошибка доступа к репозиторию %s/%s\n", owner, repo)
-				fmt.Println(err)
+				fmt.Printf("Не удалось проверить подписку %q: %v\n", sub.Repository, err)
 				continue
 			}
-			if sha != sub.LastSHA {
-				chatRepoUpdate := ChatRepoUpdate{ChatID: chatID, Repository: owner + "/" + repo, SHA: sha}
+			if latest != sub.LastSHA {
+				chatRepoUpdate := ChatRepoUpdate{ChatID: chatID, Repository: sub.Repository, SHA: latest}
 				updates = append(updates, chatRepoUpdate)
 			}
 		}
@@ -80,8 +80,8 @@ func findAllChanges(ctx context.Context, db *sql.DB, lookup *githubrepo.CommitLo
 	return updates, nil
 }
 
-func publishChangesOnce(db *sql.DB, client *kgo.Client, lookup *githubrepo.CommitLookup) {
-	changes, err := findAllChanges(context.Background(), db, lookup)
+func publishChangesOnce(db *sql.DB, client *kgo.Client, cache valkey.Client) {
+	changes, err := findAllChanges(db, cache)
 	if err != nil {
 		fmt.Println(err)
 		return
@@ -95,6 +95,111 @@ func publishChangesOnce(db *sql.DB, client *kgo.Client, lookup *githubrepo.Commi
 			continue
 		}
 	}
+}
+
+func postSubscriptionsHandler(db *sql.DB, getLatestSHA func(owner, repo string) (string, error), getLatestAnswerID func(questionID int64) (int64, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var request TrackRequest
+		err := json.NewDecoder(r.Body).Decode(&request)
+		if err != nil || request.ChatID == 0 || len(request.RepositoryURL) == 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var sub storage.Subscription
+		if strings.HasPrefix(request.RepositoryURL, "https://stackoverflow.com/questions/") {
+			questionID, err := stackoverflow.ParseQuestionURL(request.RepositoryURL)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			subAns, err := stackOverflowSubscription(questionID, getLatestAnswerID)
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			sub = subAns
+		} else {
+			owner, repo, err := githubrepo.ParseRepoURL(request.RepositoryURL)
+			if err != nil {
+				http.Error(w, "Некорректная ссылка на репозиторий", http.StatusBadRequest)
+				return
+			}
+			sha, err := getLatestSHA(owner, repo)
+			if err != nil {
+				http.Error(w, "Не удалось получить из github sha последнего коммита", http.StatusInternalServerError)
+				return
+			}
+			sub.Repository = owner + "/" + repo
+			sub.LastSHA = sha
+		}
+		err = storage.AddSubscription(db, request.ChatID, sub)
+		if errors.Is(err, storage.ErrSubscriptionExists) {
+			http.Error(w, "Репозиторий уже в списке", http.StatusConflict)
+			return
+		}
+
+		if err != nil {
+			http.Error(w, "Не удалось добавить подписку в базу данных", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	}
+}
+
+func stackOverflowSubscription(questionID int64, getLatestAnswerID func(questionID int64) (int64, error)) (storage.Subscription, error) {
+	answerID, err := getLatestAnswerID(questionID)
+	if err != nil {
+		return storage.Subscription{}, err
+	}
+	questionURL := fmt.Sprintf("https://stackoverflow.com/questions/%d", questionID)
+	sub := storage.Subscription{Repository: questionURL, LastSHA: strconv.FormatInt(answerID, 10)}
+	return sub, nil
+}
+
+func latestSubscriptionValue(repository string) (string, error) {
+	if strings.HasPrefix(repository, "https://stackoverflow.com/questions/") {
+		questionID, err := stackoverflow.ParseQuestionURL(repository)
+		if err != nil {
+			return "", err
+		}
+		answerID, err := stackoverflow.GetLatestAnswerID(questionID)
+		if err != nil {
+			return "", err
+		}
+		return strconv.FormatInt(answerID, 10), nil
+
+	} else {
+		owner, repo, ok := strings.Cut(repository, "/")
+		if !ok || owner == "" || repo == "" {
+			return "", fmt.Errorf("некорректный репозиторий: %q", repository)
+		}
+		return githubrepo.GetLatestCommitSHA(owner, repo)
+	}
+}
+
+func latestSubscriptionValueCached(cache valkey.Client, repository string) (string, error) {
+	if cache == nil {
+		return latestSubscriptionValue(repository)
+	}
+	key := "latest:" + repository
+	cmd := cache.B().Get().Key(key).Build()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 1*time.Second)
+	value, err := cache.Do(ctx1, cmd).ToString()
+	cancel1()
+	if err == nil {
+		fmt.Println("Взяли из Valkey:", key)
+		return value, nil
+	}
+	fmt.Println("Запрашиваем API:", key)
+	latest, err := latestSubscriptionValue(repository)
+	if err != nil {
+		return "", err
+	}
+	cmd = cache.B().Set().Key(key).Value(latest).ExSeconds(30).Build()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 1*time.Second)
+	_ = cache.Do(ctx2, cmd).Error()
+	cancel2()
+	return latest, nil
 }
 
 func main() {
@@ -126,11 +231,26 @@ func main() {
 	}
 	fmt.Println("Kafka подключена")
 
-	lookup, err := githubrepo.NewCommitLookup(os.Getenv("VALKEY_ADDR"))
-	if err != nil {
-		fmt.Println("Valkey недоступен при запуске. Трекер продолжит обращаться к GitHub:", err)
+	var cache valkey.Client
+	if addr := os.Getenv("VALKEY_ADDR"); addr != "" {
+		cache, err = valkey.NewClient(valkey.ClientOption{
+			InitAddress: []string{addr},
+		})
+		if err != nil {
+			fmt.Println("Не удалось подключиться к Valkey:", err)
+		} else {
+			defer cache.Close()
+
+			pingCtx, cancelPing := context.WithTimeout(context.Background(), 3*time.Second)
+			reply, err := cache.Do(pingCtx, cache.B().Arbitrary("PING").Build()).ToString()
+			cancelPing()
+			if err != nil {
+				fmt.Println("Valkey PING не удался:", err)
+			} else {
+				fmt.Println("Valkey:", reply)
+			}
+		}
 	}
-	defer lookup.Close()
 
 	mux := http.NewServeMux()
 
@@ -186,36 +306,7 @@ func main() {
 		w.WriteHeader(http.StatusNotFound)
 	})
 
-	mux.HandleFunc("POST /subscriptions", func(w http.ResponseWriter, r *http.Request) {
-		var request TrackRequest
-		err := json.NewDecoder(r.Body).Decode(&request)
-		if err != nil || request.ChatID == 0 || len(request.RepositoryURL) == 0 {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		owner, repo, err := githubrepo.ParseRepoURL(request.RepositoryURL)
-		if err != nil {
-			http.Error(w, "Не удалось удалить прочитать путь репозитория", http.StatusBadRequest)
-			return
-		}
-		sha, err := lookup.Get(r.Context(), owner, repo)
-		if err != nil {
-			http.Error(w, "Не удалось получить из github sha последнего коммита", http.StatusInternalServerError)
-			return
-		}
-		sub := storage.Subscription{Repository: owner + "/" + repo, LastSHA: sha}
-		err = storage.AddSubscription(db, request.ChatID, sub)
-		if errors.Is(err, storage.ErrSubscriptionExists) {
-			http.Error(w, "Репозиторий уже в списке", http.StatusConflict)
-			return
-		}
-
-		if err != nil {
-			http.Error(w, "Не удалось добавить подписку в базу данных", http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusCreated)
-	})
+	mux.HandleFunc("POST /subscriptions", postSubscriptionsHandler(db, githubrepo.GetLatestCommitSHA, stackoverflow.GetLatestAnswerID))
 
 	mux.HandleFunc("GET /changes", func(w http.ResponseWriter, r *http.Request) {
 		rawChatID := r.URL.Query().Get("chat_id")
@@ -233,16 +324,14 @@ func main() {
 		}
 		updates := make([]RepoUpdate, 0)
 		for _, sub := range subs {
-			owner, repo, _ := strings.Cut(sub.Repository, "/")
-			sha, err := lookup.Get(r.Context(), owner, repo)
+			latest, err := latestSubscriptionValue(sub.Repository)
 			if err != nil {
-				fmt.Printf("Ошибка доступа к репозиторию %s/%s\n", owner, repo)
-				fmt.Println(err)
+				fmt.Printf("Не удалось проверить подписку %q: %v\n", sub.Repository, err)
 				http.Error(w, "Ошибка доступа к репозиторию", http.StatusBadGateway)
 				return
 			}
-			if sha != sub.LastSHA {
-				repoUpdate := RepoUpdate{Repository: owner + "/" + repo, SHA: sha}
+			if latest != sub.LastSHA {
+				repoUpdate := RepoUpdate{Repository: sub.Repository, SHA: latest}
 				updates = append(updates, repoUpdate)
 			}
 		}
@@ -275,7 +364,7 @@ func main() {
 	})
 
 	mux.HandleFunc("GET /changes/all", func(w http.ResponseWriter, r *http.Request) {
-		changes, err := findAllChanges(r.Context(), db, lookup)
+		changes, err := findAllChanges(db, cache)
 		if err != nil {
 			fmt.Println("не удалось получить из базы данных подписки всех чатов")
 			fmt.Println(err)
@@ -294,7 +383,7 @@ func main() {
 		defer ticker.Stop()
 
 		for range ticker.C {
-			publishChangesOnce(db, client, lookup)
+			publishChangesOnce(db, client, cache)
 		}
 	}()
 

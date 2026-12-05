@@ -1,7 +1,6 @@
 package githubrepo
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,7 +36,7 @@ func ParseRepoURL(rawURL string) (owner, repo string, err error) {
 
 var githubClient = &http.Client{Timeout: 10 * time.Second}
 
-func getLatestCommitSHA(ctx context.Context, owner, repo string) (string, error) {
+func GetLatestCommitSHA(owner, repo string) (string, error) {
 	token := os.Getenv("GITHUB_TOKEN")
 	if token == "" {
 		return "", errors.New("переменная GITHUB_TOKEN не задана")
@@ -45,9 +44,9 @@ func getLatestCommitSHA(ctx context.Context, owner, repo string) (string, error)
 
 	endpoint := fmt.Sprintf(
 		"https://api.github.com/repos/%s/%s/commits?per_page=1",
-		url.PathEscape(owner), url.PathEscape(repo),
+		owner, repo,
 	)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", err
 	}

@@ -6,9 +6,8 @@ services:
       POSTGRES_PASSWORD: linktracker_dev
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "linktracker"]
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "linktracker"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -20,14 +19,14 @@ services:
     environment:
       TRACKER_ADDR: "0.0.0.0:8080"
       DATABASE_URL: "postgres://postgres:linktracker_dev@db:5432/linktracker?sslmode=disable"
-      VALKEY_ADDR: "valkey:6379"
       GITHUB_TOKEN: "${GITHUB_TOKEN:?Set GITHUB_TOKEN}"
       KAFKA_BROKER: "kafka:9092"
+      VALKEY_ADDR: "valkey:6379"
     depends_on:
       db:
         condition: service_healthy
-      kafka-init:
-        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
     ports:
       - "127.0.0.1:8080:8080"
 
@@ -57,18 +56,9 @@ services:
       timeout: 10s
       retries: 10
       start_period: 15s
-
-  kafka-init:
-    image: apache/kafka:4.4.0
-    depends_on:
-      kafka:
-        condition: service_healthy
-    entrypoint: ["/opt/kafka/bin/kafka-topics.sh"]
-    command: ["--bootstrap-server", "kafka:9092", "--create", "--if-not-exists", "--topic", "linktracker-events", "--partitions", "1", "--replication-factor", "1"]
-
   valkey:
-    image: valkey/valkey:8.1-alpine
-    command: ["valkey-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    image: valkey/valkey:8.1.12-alpine
+
 
 volumes:
   pgdata:

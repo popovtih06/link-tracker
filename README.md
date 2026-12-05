@@ -1,58 +1,105 @@
 # LinkTracker
 
-Telegram-бот на Go, который отслеживает новые коммиты в GitHub-репозиториях и присылает ссылку на коммит. Бот умеет добавлять и удалять подписки, показывать их список и проверять обновления по команде.
+Telegram-бот на Go для отслеживания новых коммитов в репозиториях GitHub и новых ответов на вопросы Stack Overflow. Трекер проверяет подписки каждые две минуты и передаёт найденные обновления боту через Kafka.
 
-## Как это работает
+## Команды
 
-- **Бот** получает команды через Telegram Bot API и вызывает REST API трекера.
-- **Трекер** хранит подписки в PostgreSQL, раз в две минуты проверяет SHA последнего коммита и публикует найденные изменения в Kafka. Valkey хранит ответ GitHub 30 секунд для повторных запросов к одному репозиторию. При недоступности Valkey трекер обращается к GitHub напрямую.
-- **Kafka** передаёт события из топика `linktracker-events` боту. После отправки уведомления бот просит трекер сохранить новый SHA и подтверждает обработку события в Kafka.
+| Команда | Действие |
+| --- | --- |
+| `/track <ссылка>` | Добавить подписку на репозиторий или вопрос |
+| `/untrack <ссылка>` | Удалить подписку |
+| `/list` | Показать подписки текущего чата |
+| `/check` | Сразу проверить все подписки текущего чата |
 
-Бот следит за последним коммитом ветки по умолчанию. Если между проверками появится несколько коммитов, уведомление будет о последнем из них. При повторной обработке события после сбоя уведомление может прийти ещё раз.
+Подписки привязаны к чату. Ссылки на один вопрос Stack Overflow с заголовком и без него приводятся к одному виду. При добавлении подписки трекер сохраняет текущее состояние источника.
 
-## Локальный запуск
+## Архитектура
 
-Понадобятся Docker с Compose, токен Telegram-бота и GitHub personal access token с доступом на чтение коммитов отслеживаемых репозиториев.
-
-Из корня клона в PowerShell:
-
-```powershell
-cd telegram-check
-Copy-Item .env.example .env
+```mermaid
+flowchart LR
+    TG["Telegram"] <-->|"Telegram Bot API"| Bot["Бот на Go"]
+    Bot -->|"REST API"| Tracker["Трекер на Go"]
+    Tracker <-->|"Подписки и последнее сохранённое обновление"| DB[("PostgreSQL")]
+    Tracker <-->|"Кэш ID и SHA на 30 секунд"| Cache[("Valkey")]
+    Tracker -->|"Последний коммит"| GH["GitHub API"]
+    Tracker -->|"Последний ответ"| SO["Stack Exchange API"]
+    Tracker -->|"Публикация событий"| Kafka["Kafka"]
+    Kafka -->|"Чтение событий"| Bot
 ```
 
-Заполни `GITHUB_TOKEN` и `TELEGRAM_BOT_TOKEN` в локальном файле `.env`. Затем запусти сервисы:
+1. Бот принимает команды в Telegram и вызывает REST API трекера.
+2. Во время фоновой проверки трекер получает текущий SHA коммита или ID ответа и сравнивает его с сохранённым значением. Valkey позволяет в течение 30 секунд повторно использовать результат запроса к API для нескольких подписок на один источник. Ручная команда `/check` обращается к API напрямую.
+3. Трекер публикует найденные изменения в топик `linktracker-events`. Бот отправляет уведомление, просит трекер сохранить новое значение и затем подтверждает позицию чтения в Kafka.
+
+Если между проверками появится несколько коммитов или ответов, уведомление покажет самое свежее обновление.
+
+## Запуск через Docker Compose
+
+Понадобятся Docker с Compose, токен Telegram-бота от BotFather и токен GitHub. Команды рассчитаны на PowerShell. Выполняйте их в каталоге `telegram-check` с `go.mod` и `compose.yaml`. Dockerfile для бота и трекера лежат в родительском каталоге.
+
+### 1. Задать токены
+
+Ввод скрыт. Переменные будут доступны в текущем окне PowerShell.
+
+```powershell
+$env:TELEGRAM_BOT_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'Telegram bot token' -AsSecureString)).Password
+$env:GITHUB_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'GitHub token' -AsSecureString)).Password
+```
+
+### 2. Подготовить инфраструктуру
 
 ```powershell
 docker volume create linktracker-pgdata
-docker compose up -d --build
-docker compose ps -a
-Invoke-RestMethod http://127.0.0.1:8080/health
+docker compose up -d --wait db kafka valkey
 ```
 
-При первом запуске PostgreSQL применяет `schema.sql` к пустому тому, а сервис `kafka-init` создаёт топик и завершается с кодом 0. Ответ `ok` от `/health` показывает, что HTTP-сервер трекера отвечает. Логи бота и трекера можно посмотреть через `docker compose logs --tail 50 bot tracker`.
+Примените схему при первом запуске с пустой базой:
 
-| Команда боту | Действие |
-| --- | --- |
-| `/track https://github.com/golang/go` | Добавить подписку |
-| `/list` | Показать подписки чата |
-| `/check` | Проверить изменения вручную |
-| `/untrack https://github.com/golang/go` | Удалить подписку |
+```powershell
+Get-Content -Raw .\schema.sql | docker compose exec -T db psql -U postgres -d linktracker -v ON_ERROR_STOP=1
+```
+
+Создайте топик для обновлений:
+
+```powershell
+docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic linktracker-events --partitions 1 --replication-factor 1
+```
+
+### 3. Собрать и запустить приложение
+
+```powershell
+docker compose up -d --build
+docker compose ps
+Invoke-RestMethod 'http://127.0.0.1:8080/health'
+```
+
+Проверка здоровья возвращает `ok`. В чате с ботом отправьте `/track https://github.com/golang/go`, затем `/list` и `/check`.
+
+Чтобы посмотреть журналы, выполните `docker compose logs -f bot tracker`. Для остановки используйте `docker compose stop`. Данные PostgreSQL сохраняются во внешнем томе `linktracker-pgdata`.
 
 ## Тесты
 
-В каталоге `telegram-check` с Go 1.26.1 или новее:
+Понадобится Go 1.26.1 или новее. Из каталога `telegram-check` выполните:
 
 ```powershell
-go test -v ./...
-go test -tags=integration -count=1 -v -timeout 3m ./...
+go test ./...
 ```
 
-Первая команда проверяет разбор GitHub-ссылок и работу при недоступном Valkey. Вторая также запускает интеграционные проверки PostgreSQL и Valkey. Для неё достаточно запущенного Docker Engine. Testcontainers сам создаёт и удаляет временные контейнеры.
+Интеграционные тесты требуют запущенного Docker. Testcontainers поднимает отдельный PostgreSQL и применяет `schema.sql`.
 
-## Код
+```powershell
+go test -tags=integration ./...
+```
 
-- [Telegram-бот](telegram-check/main.go) и [клиент Telegram API](telegram-check/telegram.go)
-- [Трекер и REST API](telegram-check/cmd/tracker/main.go)
-- [Запросы к PostgreSQL](telegram-check/internal/storage/storage.go)
-- [Клиент GitHub](telegram-check/internal/githubrepo/github.go) и [кэш Valkey](telegram-check/internal/githubrepo/cache.go)
+Тесты покрывают разбор ссылок Stack Overflow, операции с подписками в PostgreSQL, обработку неверных HTTP-запросов, повторное добавление подписки и сохранение подписки на вопрос Stack Overflow.
+
+## Структура кода
+
+| Путь | Назначение |
+| --- | --- |
+| `main.go`, `telegram.go` | Команды бота, клиент Telegram и получение событий Kafka |
+| `cmd/tracker/` | REST API и фоновая проверка подписок |
+| `internal/storage/` | Работа с PostgreSQL |
+| `internal/githubrepo/` | Получение последнего коммита |
+| `internal/stackoverflow/` | Получение последнего ответа |
+| `compose.yaml`, `schema.sql` | Локальный запуск и схема базы |

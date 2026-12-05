@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"linktracker/internal/githubrepo"
+	"linktracker/internal/stackoverflow"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +26,13 @@ func formatID(ID int64) string {
 type RepoUpdate struct {
 	Repository string `json:"repository"`
 	SHA        string `json:"sha"`
+}
+
+func formatUpdateMessage(repository, value string) string {
+	if strings.HasPrefix(repository, "https://stackoverflow.com/questions/") {
+		return fmt.Sprintf("Новый ответ на Stack Overflow\n%s", repository)
+	}
+	return fmt.Sprintf("Новый коммит в %s\nhttps://github.com/%s/commit/%s", repository, repository, value)
 }
 
 func getChangesViaHTTP(chatID int64) ([]RepoUpdate, error) {
@@ -178,8 +186,7 @@ func handleChangeEvent(token string, payload []byte) error {
 	if err != nil {
 		return err
 	}
-	commitMessage := fmt.Sprintf("Новый коммит в %s\nhttps://github.com/%s/commit/%s", change.Repository, change.Repository, change.SHA)
-	if err := sendTelegramMessage(token, formatID(change.ChatID), commitMessage); err != nil {
+	if err := sendTelegramMessage(token, formatID(change.ChatID), formatUpdateMessage(change.Repository, change.SHA)); err != nil {
 		return err
 	}
 	return updateSubscriptionShaViaHTTP(change.ChatID, change.Repository, change.SHA)
@@ -310,14 +317,24 @@ func main() {
 			}
 
 			if len(fields) == 2 && fields[0] == "/untrack" {
-				owner, repo, err := githubrepo.ParseRepoURL(fields[1])
-				if err != nil {
-					fmt.Printf("Некорректная ссылка %s\n%v\n", fields[1], err)
-					offset = update.ID + 1
-					continue
+				strRepo := ""
+				if strings.HasPrefix(fields[1], "https://stackoverflow.com/questions/") {
+					questionID, err := stackoverflow.ParseQuestionURL(fields[1])
+					if err != nil {
+						fmt.Printf("Некорректная ссылка %s\n%v\n", fields[1], err)
+						offset = update.ID + 1
+						continue
+					}
+					strRepo = fmt.Sprintf("https://stackoverflow.com/questions/%d", questionID)
+				} else {
+					owner, repo, err := githubrepo.ParseRepoURL(fields[1])
+					if err != nil {
+						fmt.Printf("Некорректная ссылка %s\n%v\n", fields[1], err)
+						offset = update.ID + 1
+						continue
+					}
+					strRepo = owner + "/" + repo
 				}
-
-				strRepo := owner + "/" + repo
 				respStr := "Репозитория нет в списке"
 				respExist, err := removeSubscriptionViaHTTP(chatID, strRepo)
 				if err != nil {
@@ -349,15 +366,14 @@ func main() {
 					continue
 				}
 				if len(changes) == 0 {
-					if err := sendTelegramMessage(token, formatID(chatID), "Новых коммитов не обнаружено"); err != nil {
+					if err := sendTelegramMessage(token, formatID(chatID), "Обновлений не обнаружено"); err != nil {
 						fmt.Println("Не удалось отправить ответ:", err)
 					}
 					offset = update.ID + 1
 					continue
 				}
 				for _, change := range changes {
-					commitMessage := fmt.Sprintf("Новый коммит в %s\nhttps://github.com/%s/commit/%s", change.Repository, change.Repository, change.SHA)
-					if err := sendTelegramMessage(token, formatID(chatID), commitMessage); err != nil {
+					if err := sendTelegramMessage(token, formatID(chatID), formatUpdateMessage(change.Repository, change.SHA)); err != nil {
 						fmt.Println("Не удалось отправить ответ:", err)
 						continue
 					}
